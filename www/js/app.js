@@ -7,14 +7,25 @@
     lang: window.DEFAULT_LANG, accepted: false, legalVersion: null, acceptedAt: null,
     profileId: null, secondaryId: null, freq: null, ear: 'both',
     volume: 0.35, notch: true, timer: 30, lastMode: null, startDate: null,
-    sessions: [], diary: [], ri: null, redflags: []
+    sessions: [], diary: [], ri: null, redflags: [],
+    // Programa de 12 meses
+    match: { ears: 'both', saved: null,
+      left: { freq: 4000, timbre: 'tone', vol: 0.2 }, right: { freq: 4000, timbre: 'tone', vol: 0.2 } },
+    baseline: null,          // { date, left, right } primera intensidad guardada
+    prog: { start: null },   // fecha de inicio del programa
+    nightVol: null,          // { left, right } último volumen nocturno usado
+    nightTimer: 480,         // minutos (0 = toda la noche)
+    nights: [],              // [{ date, hours, left, right }]
+    checkins: [],            // [{ date, annoy, attention, sleep, tolerance, thi, left, right }]
+    lessons: {}              // { índice: fecha de lectura }
   };
 
   // ---------- State ----------
   let S = load();
   function load() {
-    try { return Object.assign({}, DEF, JSON.parse(localStorage.getItem(KEY) || '{}')); }
-    catch (e) { return Object.assign({}, DEF); }
+    const base = JSON.parse(JSON.stringify(DEF)); // copia profunda: los objetos anidados no comparten referencia con DEF
+    try { return Object.assign(base, JSON.parse(localStorage.getItem(KEY) || '{}')); }
+    catch (e) { return base; }
   }
   function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }
 
@@ -74,6 +85,7 @@
 
   function startTherapy(mode) {
     if (MODES[mode]?.needsFreq && !S.freq) { toast(t('need_tune')); location.hash = '#tone'; return; }
+    if (night.int) stopNight();
     engine.volume = S.volume; engine.setPan(panOf(S.ear)); engine.freq = S.freq || 4000;
     engine.start(mode, { notch: S.notch && !!S.freq });
     S.lastMode = mode; save();
@@ -85,6 +97,7 @@
   }
 
   function stopTherapy(fade = 1) {
+    if (engine.mode === 'match') { if (night.int) stopNight(); else engine.stop(0.2); preview.ear = null; return; }
     if (!engine.playing || engine.mode === 'tone') { engine.stop(0.2); return; }
     engine.stop(fade);
     clearInterval(player.int); player.int = null;
@@ -109,9 +122,13 @@
 
   function updateMini() {
     const mp = $('#miniplayer');
-    const show = engine.playing && engine.mode !== 'tone' && currentRoute() !== 'therapy';
+    const isNight = engine.playing && engine.mode === 'match' && !!night.int;
+    const show = isNight ? currentRoute() !== 'night'
+      : engine.playing && !['tone', 'match'].includes(engine.mode) && currentRoute() !== 'therapy';
     mp.hidden = !show;
-    if (show) $('#miniName').textContent = `${MODES[engine.mode]?.icon || '🎧'} ${MODES[engine.mode]?.n || ''}`;
+    if (!show) return;
+    $('.mini-info', mp).setAttribute('href', isNight ? '#night' : '#therapy');
+    $('#miniName').textContent = isNight ? `🌙 ${t('night_title')}` : `${MODES[engine.mode]?.icon || '🎧'} ${MODES[engine.mode]?.n || ''}`;
   }
 
   // ---------- Views ----------
@@ -167,6 +184,7 @@
       <a class="btn primary block" href="#test">${t('take_test')}</a>
       <a class="btn ghost block" href="#profiles">${t('choose_manual')}</a>
     </section>`}
+    ${programHomeCard()}
     <section class="grid2">
       <a class="card stat" href="#diary"><small class="muted">${t('today_log')}</small><b>${todayDone ? t('done') : t('pending')}</b></a>
       <a class="card stat" href="#diary"><small class="muted">${t('therapy_week')}</small><b>${weekMinutes()} min</b></a>
@@ -175,6 +193,16 @@
     </section>
     ${p ? `<section class="card"><h3>${t('tip')}</h3><p>${p.tips[new Date().getDate() % p.tips.length]}</p></section>` : ''}`;
   };
+
+  function programHomeCard() {
+    if (!S.prog.start) return `<a class="card program-card" href="#program"><div class="row"><span class="big-icon">🌙</span>
+      <div><h2>${t('prog_title')}</h2><p class="muted">${t('prog_card_off')}</p></div></div></a>`;
+    const day = progDay();
+    return `<section class="card program-card"><div class="row between wrap">
+      <div><small class="muted">🌙 ${t('prog_title')} · ${t('prog_day', { d: Math.min(day, 365) })}</small><h2>${t('phase_' + phaseOf(day))}</h2></div>${tonightCard()}</div>
+      <div class="progressbar"><span style="width:${Math.min(100, day / 3.65).toFixed(1)}%"></span></div>
+      <div class="row wrap gap"><a class="btn primary" href="#night">${t('start_night')}</a><a class="btn" href="#program">${t('nav_program')}</a></div></section>`;
+  }
 
   views.test = () => `
     <section class="card"><h1>${t('test_title')}</h1><p class="muted">${t('test_desc')}</p></section>
@@ -381,9 +409,416 @@
       <div class="legend"><span class="k1">● ${t('lg_loud')}</span><span class="k2">● ${t('lg_annoy')}</span><span class="k3">● ${t('lg_sleep')}</span></div>`;
   }
 
+  // =====================================================================
+  // ---------- Programa de 12 meses ----------
+  // Firma sonora por oído + estimulación nocturna + curso semanal + controles + evolución.
+  // =====================================================================
+  const course = () => L.course || window.I18N.en.course;
+  const EARS = ['left', 'right'];
+  const earsOn = () => S.match.ears === 'both' ? EARS : [S.match.ears];
+  const earName = e => t(e === 'left' ? 'ear_l' : 'ear_r');
+  const dB = v => v > 0 ? (40 * Math.log10(v)) : -99;                 // nivel relativo (ganancia = vol²)
+  const fmtDb = v => v > 0 ? dB(v).toFixed(1) : '−∞';
+  const timbreName = k => t('timbre_' + k);
+  const daysBetween = (a, b) => Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000);
+  const addDays = (s, n) => { const d = new Date(s + 'T00:00:00'); d.setDate(d.getDate() + n); return dateStr(d); };
+  // Una sesión que empieza de madrugada cuenta para la noche anterior
+  const nightDate = () => dateStr(new Date(Date.now() - 6 * 3600000));
+
+  const progDayOf = s => S.prog.start ? daysBetween(S.prog.start, s) + 1 : 0;   // 1..
+  const progDay = () => progDayOf(nightDate());
+  function phaseOf(day) {
+    if (!S.prog.start || day < 1) return 'none';
+    if (day <= 28) return 'adapt';
+    if (day <= 150) return 'cont';
+    if (day <= 365) return 'wean';
+    return 'done';
+  }
+  function nightsPerWeek(day) {
+    const ph = phaseOf(day);
+    if (ph === 'adapt' || ph === 'cont') return 7;
+    if (ph === 'wean') return day <= 210 ? 5 : day <= 270 ? 4 : day <= 330 ? 3 : 2;
+    return 0;
+  }
+  // Reparte las noches de la semana de forma pareja (p. ej. 3/7 → noche sí, noche no...)
+  function isStimNight(s) {
+    const day = progDayOf(s); const n = nightsPerWeek(day);
+    if (n >= 7) return true; if (n <= 0) return false;
+    const k = (day - 1) % 7;
+    return Math.floor((k + 1) * n / 7) > Math.floor(k * n / 7);
+  }
+  const progWeek = () => Math.max(1, Math.floor((progDay() - 1) / 7) + 1);
+  const lessonOpen = i => !S.prog.start || progWeek() >= i + 1;
+  function nextCheckin() {
+    const ref = S.checkins.length ? S.checkins[S.checkins.length - 1].date : S.prog.start;
+    if (!ref) return null;
+    const due = addDays(ref, 28);
+    return { date: due, days: daysBetween(today(), due) };
+  }
+  const nightOf = s => S.nights.find(n => n.date === s);
+
+  // ---- Métricas ----
+  function lastNights(n) {
+    const from = addDays(nightDate(), -(n - 1));
+    return S.nights.filter(x => x.date >= from);
+  }
+  function adherence(days = 30) {
+    let planned = 0, done = 0;
+    for (let i = 0; i < days; i++) {
+      const s = addDays(nightDate(), -i);
+      if (S.prog.start && s < S.prog.start) continue;
+      const plan = S.prog.start ? isStimNight(s) : true;
+      const n = nightOf(s);
+      if (plan) { planned++; if (n && n.hours > 0) done++; }
+    }
+    return planned ? Math.round(100 * done / planned) : null;
+  }
+  function avgHours(days = 30) {
+    const ns = lastNights(days).filter(n => n.hours > 0);
+    return ns.length ? ns.reduce((a, n) => a + n.hours, 0) / ns.length : null;
+  }
+  function currentLevels() {
+    const c = S.checkins[S.checkins.length - 1];
+    return c && (c.left || c.right) ? { left: c.left, right: c.right } : { left: S.match.left.vol, right: S.match.right.vol };
+  }
+  // Cambio de intensidad (dB) respecto a la medición inicial, promedio de los oídos activos
+  function loudChange() {
+    if (!S.baseline) return null;
+    const cur = currentLevels();
+    const v = earsOn().filter(e => S.baseline[e] > 0 && cur[e] > 0).map(e => 40 * Math.log10(cur[e] / S.baseline[e]));
+    return v.length ? v.reduce((a, x) => a + x, 0) / v.length : null;
+  }
+  const fmtChange = d => d === null ? '—' : Math.abs(d) < 0.5 ? t('db_same') : d < 0 ? t('db_less', { n: Math.abs(d).toFixed(1) }) : t('db_more', { n: d.toFixed(1) });
+  function indexParts() {
+    const c = S.checkins[S.checkins.length - 1];
+    const lc = loudChange(), ad = adherence(), ah = avgHours();
+    const parts = [
+      ['constancy', ad],
+      ['hours', ah === null ? null : Math.min(ah / 6, 1) * 100],
+      ['stage', S.prog.start ? Math.min(progDay() / 365, 1) * 100 : null],
+      ['loudness', lc === null ? null : Math.min(Math.max(-lc, 0) / 10, 1) * 100],
+      ['wellbeing', c ? (10 - c.annoy) * 10 : null],
+      ['attention', c ? (10 - c.attention) * 10 : null],
+      ['sleep', c ? c.sleep * 10 : null],
+      ['tolerance', c ? c.tolerance * 10 : null]
+    ];
+    if (c && c.thi !== null && c.thi !== undefined && c.thi !== '') parts.push(['thi', 100 - c.thi]);
+    return parts;
+  }
+  function progIndex() {
+    const v = indexParts().map(p => p[1]).filter(x => x !== null && !isNaN(x));
+    return v.length ? v.reduce((a, x) => a + x, 0) / v.length : null;
+  }
+
+  // ---- Gráficos ----
+  function levelChart(days = 120) {
+    const data = [...S.nights].sort((a, b) => a.date.localeCompare(b.date)).slice(-days);
+    if (data.length < 2) return `<p class="muted">${t('progress_empty')}</p>`;
+    const W = 640, H = 260, pl = 40, pr = 10, pt = 12, chartB = 170, barT = 190, barB = 240;
+    const d0 = data[0].date, span = Math.max(1, daysBetween(d0, data[data.length - 1].date));
+    const x = s => pl + daysBetween(d0, s) * (W - pl - pr) / span;
+    const vals = []; data.forEach(n => EARS.forEach(e => { if (n[e] > 0) vals.push(dB(n[e])); }));
+    let lo = Math.floor(Math.min(...vals) - 2), hi = Math.ceil(Math.max(...vals) + 2);
+    if (!isFinite(lo)) { lo = -40; hi = 0; }
+    const y = v => pt + (hi - v) * (chartB - pt) / Math.max(1, hi - lo);
+    const grid = [lo, Math.round((lo + hi) / 2), hi].map(v => `<line x1="${pl}" x2="${W - pr}" y1="${y(v)}" y2="${y(v)}" class="gridl"/><text x="2" y="${y(v) + 4}" class="axis">${v} dB</text>`).join('');
+    const dots = EARS.map(e => data.filter(n => n[e] > 0).map(n =>
+      `<circle cx="${x(n.date).toFixed(1)}" cy="${y(dB(n[e])).toFixed(1)}" r="2.6" class="dot-${e}"/>`).join('')).join('');
+    const bw = Math.max(2, (W - pl - pr) / (span + 1) - 1);
+    const bars = data.map(n => {
+      const h = Math.min(n.hours, 10) / 10 * (barB - barT);
+      return `<rect x="${(x(n.date) - bw / 2).toFixed(1)}" y="${(barB - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" class="${n.hours >= 4 ? 'bar-ok' : 'bar-low'}"/>`;
+    }).join('');
+    const lbls = [data[0].date, data[data.length - 1].date].map((s, i) => `<text x="${x(s)}" y="${H - 4}" class="axis" text-anchor="${i ? 'end' : 'start'}">${fmtDate(s, true)}</text>`).join('');
+    return `<svg viewBox="0 0 ${W} ${H}" class="chart" role="img" aria-label="${t('chart_level_title')}">${grid}${dots}
+      <line x1="${pl}" x2="${W - pr}" y1="${barB}" y2="${barB}" class="gridl"/><text x="2" y="${barB}" class="axis">h</text>${bars}${lbls}</svg>
+      <div class="legend"><span class="kl">● ${t('ear_l')}</span><span class="kr">● ${t('ear_r')}</span><span class="kok">■ ≥ 4 h</span><span class="klow">■ &lt; 4 h</span></div>`;
+  }
+
+  function radar() {
+    const parts = indexParts();
+    const R = 110, cx = 160, cy = 140, n = parts.length;
+    const pt = (i, r) => { const a = -Math.PI / 2 + i * 2 * Math.PI / n; return [cx + r * Math.cos(a), cy + r * Math.sin(a)]; };
+    const rings = [0.25, 0.5, 0.75, 1].map(f => `<polygon points="${parts.map((_, i) => pt(i, R * f).join(',')).join(' ')}" class="ring"/>`).join('');
+    const axes = parts.map((p, i) => {
+      const [x2, y2] = pt(i, R), [lx, ly] = pt(i, R + 18);
+      return `<line x1="${cx}" y1="${cy}" x2="${x2}" y2="${y2}" class="gridl"/><text x="${lx}" y="${ly + 4}" class="axis" text-anchor="${Math.abs(lx - cx) < 8 ? 'middle' : lx > cx ? 'start' : 'end'}">${t('ax_' + p[0])}</text>`;
+    }).join('');
+    const poly = parts.map((p, i) => pt(i, R * Math.max(0, Math.min(100, p[1] ?? 0)) / 100).join(',')).join(' ');
+    const idx = progIndex();
+    return `<svg viewBox="0 0 320 290" class="chart radar" role="img" aria-label="${t('radar_title')}">${rings}${axes}
+      <polygon points="${poly}" class="area"/><text x="${cx}" y="${cy + 6}" text-anchor="middle" class="radar-idx">${idx === null ? '—' : idx.toFixed(1)}</text></svg>`;
+  }
+
+  // ---- Vistas ----
+  const phaseList = ['adapt', 'cont', 'wean'];
+  function phaseTimeline() {
+    const cur = phaseOf(progDay());
+    return `<ol class="phases">${phaseList.map(k => `<li class="${cur === k ? 'now' : ''}"><b>${t('phase_' + k)}</b><span class="muted small">${t('phase_' + k + '_d')}</span></li>`).join('')}</ol>
+      <p class="muted small center">${t('approx_year')}</p>`;
+  }
+  function tonightCard() {
+    const nd = nightDate(), done = nightOf(nd);
+    const stim = isStimNight(nd), day = progDay();
+    return `<div class="tonight ${stim ? 'yes' : 'no'}"><small class="muted">${t('tonight')}</small>
+      <b>${done ? t('tonight_done') : stim ? t('tonight_yes') : t('tonight_no')}</b>
+      ${phaseOf(day) === 'wean' ? `<small class="muted">${t('nights_week', { n: nightsPerWeek(day) })}</small>` : ''}</div>`;
+  }
+
+  views.program = () => {
+    const started = !!S.prog.start, day = progDay(), ph = phaseOf(day), nc = nextCheckin();
+    const li = Math.min(progWeek() - 1, course().length - 1);
+    return `
+    <section class="card hero"><h1>🌙 ${t('prog_title')}</h1><p class="lead">${t('prog_lead')}</p></section>
+    <div class="alert info small">ℹ️ ${t('prog_disclaimer')}</div>
+    ${started ? `
+    <section class="card">
+      <div class="row between wrap"><div><small class="muted">${t('prog_phase_now')}</small><h2>${t('phase_' + ph)}</h2>
+        <small class="muted">${t('prog_day', { d: Math.min(day, 365) })}</small></div>${tonightCard()}</div>
+      <div class="progressbar"><span style="width:${Math.min(100, day / 3.65).toFixed(1)}%"></span></div>
+      <a class="btn primary block" href="#night">${t('start_night')}</a>
+      <div class="grid2 mt">
+        <a class="card stat" href="#course"><small class="muted">${t('next_lesson')}</small><b>${esc(course()[li].t)}</b></a>
+        <a class="card stat" href="#checkin"><small class="muted">${t('next_checkin')}</small><b>${nc ? (nc.days <= 0 ? t('checkin_due') : t('checkin_in', { d: nc.days })) : '—'}</b></a>
+        <a class="card stat" href="#progress"><small class="muted">${t('adherence')}</small><b>${adherence() ?? '—'}${adherence() === null ? '' : ' %'}</b></a>
+        <a class="card stat" href="#match"><small class="muted">${t('loud_change')}</small><b>${fmtChange(loudChange())}</b></a>
+      </div>
+    </section>` : `
+    <section class="card"><h2>${t('prog_how_title')}</h2>${list(t('prog_how'))}</section>
+    <section class="card"><h2>${t('prog_steps_title')}</h2>${list(t('prog_steps'), 'ol')}
+      ${S.match.saved ? `
+      <label class="field"><span>📅 ${t('prog_start_date')}</span><input type="date" id="progStart" value="${today()}"></label>
+      <button class="btn primary block" data-action="progStart">${t('prog_start_btn')}</button>` : `
+      <div class="alert info">${t('prog_need_match')}</div><a class="btn primary block" href="#match">🎛️ ${t('match_title')}</a>`}
+    </section>`}
+    <section class="card"><h2>${t('phases_title')}</h2>${phaseTimeline()}</section>
+    <section class="card"><h2>${t('match_summary')}</h2>${matchSummary()}<a class="btn block" href="#match">${S.match.saved ? t('match_redo') : t('match_title')}</a></section>
+    <nav class="menu card">
+      <a href="#course">${t('m_course')}</a><a href="#checkin">✅ ${t('checkin_title')}</a>
+      <a href="#progress">${t('m_progress')}</a><a href="#report">${t('m_report')}</a>
+    </nav>
+    ${started ? `<button class="btn danger block" data-action="progReset">${t('prog_reset')}</button>` : ''}`;
+  };
+
+  function matchSummary() {
+    if (!S.match.saved) return `<p class="muted">${t('match_none')}</p>`;
+    return `<table class="tbl"><tr><th>${t('col_ear')}</th><th>${t('col_timbre')}</th><th>${t('col_freq')}</th><th>${t('col_level')}</th></tr>
+      ${earsOn().map(e => { const m = S.match[e]; return `<tr><td>${earName(e)}</td><td>${timbreName(m.timbre)}</td><td>${fmtHz(m.freq)}</td><td>${fmtDb(m.vol)} dB</td></tr>`; }).join('')}</table>
+      ${S.baseline ? `<p class="muted small">${t('match_baseline', { d: fmtDate(S.baseline.date) })}</p>` : ''}`;
+  }
+
+  const preview = { ear: null };
+  views.match = arg => {
+    const fromCheckin = arg === 'checkin';
+    return `
+    <section class="card"><h1>🎛️ ${t('match_title')}</h1><p class="muted">${t('match_desc')}</p>
+      ${fromCheckin ? `<div class="alert info">${t('checkin_desc')}</div>` : ''}
+      <div class="field"><span>👂 ${t('match_ears')}</span>
+        <div class="seg">${[['left', 'ear_left_only'], ['both', 'ear_both_l'], ['right', 'ear_right_only']].map(([k, l]) =>
+          `<button class="${S.match.ears === k ? 'sel' : ''}" data-action="matchEars" data-v="${k}">${t(l)}</button>`).join('')}</div></div>
+    </section>
+    ${earsOn().map(e => matchEarCard(e, fromCheckin)).join('')}
+    <button class="btn primary block" data-action="matchSave" data-back="${fromCheckin ? 'checkin' : ''}">${t('match_save')}</button>`;
+  };
+
+  function matchEarCard(e, levelOnly) {
+    const m = S.match[e], on = preview.ear === e && engine.playing && engine.mode === 'match';
+    const v = Math.round(1000 * Math.log(m.freq / 125) / Math.log(14000 / 125));
+    return `<section class="card ear-card ear-${e}">
+      <div class="row between"><h2>${t('match_ear_title', { e: earName(e) })}</h2>
+        <button class="btn ${on ? 'primary' : ''}" data-action="matchPreview" data-ear="${e}">${on ? '■ ' + t('preview_stop') : '▶ ' + t('preview')}</button></div>
+      ${levelOnly ? '' : `
+      <div class="field"><span>${t('timbre_lbl')}</span>
+        <div class="seg">${['tone', 'narrow', 'band', 'cricket'].map(k =>
+          `<button class="${m.timbre === k ? 'sel' : ''}" data-action="matchTimbre" data-ear="${e}" data-v="${k}">${timbreName(k)}</button>`).join('')}</div></div>
+      <div class="field"><span>${t('pitch_lbl')} <b id="mf_${e}">${fmtHz(m.freq)}</b></span>
+        <input type="range" min="0" max="1000" step="1" value="${v}" data-input="matchFreq" data-ear="${e}" aria-label="${t('freq_aria')}">
+        <div class="row wrap gap center-row">
+          <button class="btn small" data-action="matchStep" data-ear="${e}" data-k="-1">${t('semitone_down')}</button>
+          <button class="btn small" data-action="matchStep" data-ear="${e}" data-k="1">${t('semitone_up')}</button>
+          <button class="btn small" data-action="matchOct" data-ear="${e}" data-m="0.5">÷2</button>
+          <button class="btn small" data-action="matchOct" data-ear="${e}" data-m="2">×2</button>
+        </div>
+        <p class="muted small">${t('octave_check')}</p></div>`}
+      <div class="field"><span>${t('level_lbl')} <b id="mv_${e}">${t('level_db', { db: fmtDb(m.vol) })}</b></span>
+        <input type="range" min="0" max="1" step="0.005" value="${m.vol}" data-input="matchVol" data-ear="${e}"></div>
+    </section>`;
+  }
+
+  function matchCfg(only, vols) {
+    const cfg = {};
+    EARS.forEach(e => {
+      const m = S.match[e];
+      cfg[e] = { on: (only ? e === only : earsOn().includes(e)), freq: m.freq, timbre: m.timbre, vol: vols ? vols[e] : m.vol };
+    });
+    return cfg;
+  }
+
+  // ---- Sesión nocturna ----
+  const night = { startedAt: 0, endAt: 0, int: null, wake: null, dim: false };
+  const nightVols = () => S.nightVol || { left: S.match.left.vol, right: S.match.right.vol };
+
+  views.night = () => {
+    if (!S.match.saved) return `<section class="card"><h1>🌙 ${t('night_title')}</h1><div class="alert info">${t('prog_need_match')}</div>
+      <a class="btn primary block" href="#match">🎛️ ${t('match_title')}</a></section>`;
+    const run = !!night.int, nv = nightVols();
+    return `
+    <section class="card player">
+      <h1>🌙 ${t('night_title')}</h1>
+      ${S.prog.start ? tonightCard() : ''}
+      <p class="muted">${t('night_desc')}</p>
+      ${earsOn().map(e => `<label class="field"><span>🔈 ${t('night_level', { e: earName(e) })} <b id="nv_${e}">${t('level_db', { db: fmtDb(nv[e]) })}</b></span>
+        <input type="range" min="0" max="1" step="0.005" value="${nv[e]}" data-input="nightVol" data-ear="${e}"></label>`).join('')}
+      <div class="field"><span>⏱️ ${t('night_timer')}</span>
+        <div class="seg">${[120, 240, 360, 480, 0].map(k => `<button class="${S.nightTimer === k ? 'sel' : ''}" data-action="nightTimer" data-v="${k}">${k ? k / 60 + ' h' : t('night_until')}</button>`).join('')}</div></div>
+      <button class="btn ${run ? 'danger' : 'primary'} block big" data-action="${run ? 'nightStop' : 'nightStart'}">${run ? t('night_stop') : t('night_start')}</button>
+      <div class="center" id="nightElapsed">${run ? '' : ''}</div>
+      <p class="muted small">${t('night_bg_warn')}</p>
+    </section>
+    ${run ? `<div id="nightDim" class="night-dim ${night.dim ? 'on' : ''}" data-action="nightUndim"><div class="night-clock" id="nightClock"></div>
+      <div class="muted small" id="nightDimTime"></div><div class="muted small">${t('night_dim_hint')}</div></div>` : ''}`;
+  };
+
+  async function wakeOn() { try { if ('wakeLock' in navigator) night.wake = await navigator.wakeLock.request('screen'); } catch (e) {} }
+  function wakeOff() { try { night.wake && night.wake.release(); } catch (e) {} night.wake = null; }
+  document.addEventListener('visibilitychange', () => { if (night.int && document.visibilityState === 'visible') wakeOn(); });
+
+  function startNight() {
+    if (engine.playing && engine.mode !== 'match') stopTherapy(0.3);
+    const nv = nightVols(); S.nightVol = nv; save();
+    engine.startMatch(matchCfg(null, nv), { fadeIn: 20 });
+    preview.ear = null;
+    night.startedAt = Date.now();
+    night.endAt = S.nightTimer ? night.startedAt + S.nightTimer * 60000 : 0;
+    night.dim = false;
+    clearInterval(night.int); night.int = setInterval(nightTick, 1000);
+    clearTimeout(night.dimT); night.dimT = setTimeout(() => { night.dim = true; const d = $('#nightDim'); if (d) d.classList.add('on'); }, 20000);
+    wakeOn(); render();
+  }
+
+  function stopNight(auto) {
+    if (!night.int) return;
+    clearInterval(night.int); night.int = null; clearTimeout(night.dimT);
+    engine.stop(auto ? 30 : 2); wakeOff();
+    const min = (Date.now() - night.startedAt) / 60000;
+    if (min >= 10) {
+      const nd = dateStr(new Date(night.startedAt - 6 * 3600000)), nv = nightVols();
+      const prev = nightOf(nd);
+      const hours = Math.round(((prev ? prev.hours : 0) + min / 60) * 10) / 10;
+      S.nights = S.nights.filter(n => n.date !== nd).concat({ date: nd, hours, left: earsOn().includes('left') ? nv.left : 0, right: earsOn().includes('right') ? nv.right : 0 });
+      save(); toast(t('night_saved', { h: hours }));
+    } else toast(t('night_too_short'));
+    updateMini();
+    if (currentRoute() === 'night') render();
+  }
+
+  function nightTick() {
+    if (!night.int) return;
+    const el = Date.now() - night.startedAt;
+    let txt = `${Math.floor(el / 3600000)}:${pad(Math.floor(el / 60000) % 60)}:${pad(Math.floor(el / 1000) % 60)}`;
+    if (night.endAt) {
+      const r = night.endAt - Date.now();
+      if (r <= 0) { stopNight(true); return; }
+      txt += ' · ' + t('remaining', { m: Math.ceil(r / 60000) }).replace(/^\s*·?\s*/, '');
+    }
+    const e = $('#nightElapsed'); if (e) e.textContent = `${t('night_running')} · ${txt}`;
+    const c = $('#nightClock'); if (c) { const d = new Date(); c.textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+    const dt = $('#nightDimTime'); if (dt) dt.textContent = txt;
+    const m = $('#miniTime'); if (m) m.textContent = txt;
+  }
+
+  // ---- Curso ----
+  views.course = () => {
+    const C = course(), read = Object.keys(S.lessons).length;
+    return `
+    <section class="card"><h1>📚 ${t('course_title')}</h1><p class="muted">${t('course_desc')}</p>
+      <p><b>${t('course_progress', { a: read, b: C.length })}</b></p>
+      ${S.prog.start ? '' : `<p class="muted small">${t('lessons_all_open')}</p>`}</section>
+    ${C.map((l, i) => {
+      const open = lessonOpen(i), done = S.lessons[i];
+      return open ? `<details class="card lesson ${done ? 'done' : ''}" ${i === Math.min(progWeek() - 1, C.length - 1) && S.prog.start && !done ? 'open' : ''}>
+        <summary><small class="muted">${t('lesson_n', { n: i + 1 })}</small> <b>${esc(l.t)}</b> ${done ? `<span class="tag">✔</span>` : ''}</summary>
+        ${l.p.map(p => `<p>${esc(p)}</p>`).join('')}
+        <div class="alert info"><b>${t('practice')}:</b> ${esc(l.x)}</div>
+        <button class="btn ${done ? '' : 'primary'}" data-action="lessonRead" data-i="${i}" ${done ? 'disabled' : ''}>${done ? t('lesson_done') : t('lesson_read')}</button>
+      </details>` : `<div class="card lesson locked"><small class="muted">${t('lesson_n', { n: i + 1 })}</small> <b>🔒 ${esc(l.t)}</b>
+        <p class="muted small">${t('lesson_locked', { w: i + 1 })}</p></div>`;
+    }).join('')}`;
+  };
+
+  // ---- Controles ----
+  views.checkin = () => {
+    const last = S.checkins[S.checkins.length - 1] || {};
+    const sl = [['annoy', last.annoy ?? 5], ['attention', last.attention ?? 5], ['sleep', last.sleep ?? 5], ['tolerance', last.tolerance ?? 5]];
+    return `
+    <section class="card"><h1>✅ ${t('checkin_title')}</h1><p class="muted">${t('checkin_desc')}</p>
+      ${S.match.saved ? `<a class="btn block" href="#match/checkin">🎛️ ${t('ck_redo_level')}</a>${matchSummary()}` : `<div class="alert info">${t('prog_need_match')}</div>`}
+    </section>
+    <form id="checkinForm" class="card">
+      ${sl.map(([k, v]) => `<label class="field"><span>${t('ck_' + k)} <b id="ck_${k}">${v}</b></span>
+        <input type="range" min="0" max="10" step="1" name="${k}" value="${v}" data-input="ckLbl"></label>`).join('')}
+      <label class="field"><span>${t('ck_thi')}</span><input type="number" name="thi" min="0" max="100" step="1" inputmode="numeric" value=""></label>
+      <button class="btn primary block" type="submit">${t('ck_save')}</button>
+    </form>
+    <section class="card"><h2>${t('ck_list')}</h2>${checkinTable()}</section>`;
+  };
+
+  function checkinTable() {
+    if (!S.checkins.length) return `<p class="muted">${t('ck_none')}</p>`;
+    return `<table class="tbl"><tr><th>${t('col_date')}</th><th>😣</th><th>👀</th><th>😴</th><th>🤝</th><th>THI</th><th>${t('col_level')}</th></tr>
+      ${[...S.checkins].reverse().map(c => `<tr><td>${fmtDate(c.date)}</td><td>${c.annoy}</td><td>${c.attention}</td><td>${c.sleep}</td><td>${c.tolerance}</td>
+        <td>${c.thi ?? '—'}</td><td>${earsOn().map(e => c[e] ? fmtDb(c[e]) : '—').join(' / ')}</td></tr>`).join('')}</table>`;
+  }
+
+  // ---- Evolución ----
+  views.progress = () => {
+    const nAll = lastNights(30).filter(n => n.hours > 0).length, ah = avgHours();
+    return `
+    <section class="card"><h1>📊 ${t('progress_title')}</h1></section>
+    <section class="grid2">
+      <div class="card stat"><small class="muted">${t('adherence')}</small><b>${adherence() ?? '—'}${adherence() === null ? '' : ' %'}</b></div>
+      <div class="card stat"><small class="muted">${t('avg_hours')}</small><b>${ah === null ? '—' : ah.toFixed(1) + ' h'}</b></div>
+      <div class="card stat"><small class="muted">${t('nights_done')}</small><b>${nAll} / 30</b></div>
+      <div class="card stat"><small class="muted">${t('loud_change')}</small><b>${fmtChange(loudChange())}</b><small class="muted">${t('since_start')}</small></div>
+    </section>
+    <section class="card"><h2>${t('chart_level_title')}</h2><p class="muted small">${t('chart_level_desc')}</p>${levelChart()}</section>
+    <section class="card"><h2>${t('radar_title')}</h2><p class="muted small">${t('radar_desc')}</p>${radar()}</section>
+    <section class="card"><h2>${t('ck_list')}</h2>${checkinTable()}<a class="btn block" href="#checkin">✅ ${t('checkin_title')}</a></section>
+    <a class="btn block" href="#report">${t('m_report')}</a>`;
+  };
+
+  views.report = () => {
+    const ns = [...lastNights(30)].sort((a, b) => b.date.localeCompare(a.date)), idx = progIndex(), ah = avgHours();
+    return `
+    <section class="card report"><div class="row between wrap"><h1>${t('report_title')}</h1>
+      <button class="btn primary noprint" data-action="print">${t('report_print')}</button></div>
+      <p class="muted small noprint">${t('report_desc')}</p>
+      <p class="small">${t('report_generated', { d: fmtDate(today()) })} · ${t('report_patient_note')}</p>
+      <table class="tbl">
+        <tr><th>${t('prog_phase_now')}</th><td>${t('phase_' + phaseOf(progDay()))}${S.prog.start ? ` · ${t('prog_day', { d: Math.min(progDay(), 365) })}` : ''}</td></tr>
+        <tr><th>${t('adherence')}</th><td>${adherence() ?? '—'}${adherence() === null ? '' : ' %'}</td></tr>
+        <tr><th>${t('avg_hours')}</th><td>${ah === null ? '—' : ah.toFixed(1) + ' h'}</td></tr>
+        <tr><th>${t('loud_change')}</th><td>${fmtChange(loudChange())} (${t('since_start')})</td></tr>
+        <tr><th>${t('radar_title')}</th><td>${idx === null ? '—' : idx.toFixed(1)}</td></tr>
+      </table>
+      <h2>${t('report_match')}</h2>${matchSummary()}
+      <h2>${t('chart_level_title')}</h2>${levelChart()}
+      <h2>${t('radar_title')}</h2>${radar()}
+      <h2>${t('report_checks')}</h2>${checkinTable()}
+      <h2>${t('report_nights')}</h2>
+      ${ns.length ? `<table class="tbl"><tr><th>${t('col_date')}</th><th>h</th>${earsOn().map(e => `<th>${earName(e)}</th>`).join('')}</tr>
+        ${ns.map(n => `<tr><td>${fmtDate(n.date)}</td><td>${n.hours}</td>${earsOn().map(e => `<td>${n[e] ? fmtDb(n[e]) + ' dB' : '—'}</td>`).join('')}</tr>`).join('')}</table>` : `<p class="muted">—</p>`}
+    </section>`;
+  };
+
   views.more = () => `
     <section class="card"><h1>${t('more_title')}</h1>
       <nav class="menu">
+        <a href="#program">${t('m_program')}</a>
+        <a href="#match">${t('m_match')}</a>
+        <a href="#course">${t('m_course')}</a>
+        <a href="#progress">${t('m_progress')}</a>
+        <a href="#relax">${t('m_relax')}</a>
         <a href="#profiles">${t('m_profiles')}</a>
         <a href="#test">${t('m_test')}</a>
         <a href="#tone">${t('m_tone')}</a>
@@ -535,8 +970,66 @@
       S = load(); S.lang = lang; location.hash = '#welcome'; render();
     },
     async install() { if (installPrompt) { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; render(); } },
-    stopMini() { stopTherapy(); }
+    stopMini() { stopTherapy(); },
+
+    // ---- Programa de 12 meses ----
+    matchEars(el) { S.match.ears = el.dataset.v; save(); if (engine.mode === 'match') engine.stop(0.2); preview.ear = null; render(); },
+    matchTimbre(el) {
+      S.match[el.dataset.ear].timbre = el.dataset.v; save();
+      if (preview.ear === el.dataset.ear && engine.playing) engine.startMatch(matchCfg(preview.ear), { fadeIn: 0.2 });
+      render();
+    },
+    matchPreview(el) {
+      const e = el.dataset.ear;
+      if (preview.ear === e && engine.playing && engine.mode === 'match') { engine.stop(0.2); preview.ear = null; }
+      else {
+        if (night.int) stopNight(); else if (engine.playing) stopTherapy(0.2);
+        preview.ear = e; engine.startMatch(matchCfg(e), { fadeIn: 0.3 });
+      }
+      render();
+    },
+    matchStep(el) { setMatchFreq(el.dataset.ear, S.match[el.dataset.ear].freq * Math.pow(2, +el.dataset.k / 12)); },
+    matchOct(el) { setMatchFreq(el.dataset.ear, S.match[el.dataset.ear].freq * +el.dataset.m); render(); },
+    matchSave(el) {
+      if (engine.mode === 'match' && !night.int) engine.stop(0.3);
+      preview.ear = null;
+      const now = new Date().toISOString();
+      S.match.saved = now;
+      const lv = { left: S.match.left.vol, right: S.match.right.vol };
+      if (!S.baseline) S.baseline = { date: today(), ...lv };
+      S.nightVol = { ...lv };                         // la noche arranca con la intensidad recién medida
+      S._pendingLevels = { date: today(), ...lv };    // se adjunta al próximo control
+      save(); toast(t('match_saved'));
+      location.hash = el.dataset.back === 'checkin' ? '#checkin' : '#program';
+    },
+    progStart() {
+      const d = $('#progStart')?.value || today();
+      S.prog.start = d; save(); toast(t('prog_started')); render();
+    },
+    progReset() { if (confirm(t('prog_reset_confirm'))) { S.prog.start = null; save(); render(); } },
+    nightStart() { startNight(); },
+    nightStop() { stopNight(); },
+    nightTimer(el) {
+      S.nightTimer = +el.dataset.v; save();
+      if (night.int) night.endAt = S.nightTimer ? night.startedAt + S.nightTimer * 60000 : 0;
+      render();
+    },
+    nightUndim() {
+      night.dim = false; const d = $('#nightDim'); if (d) d.classList.remove('on');
+      clearTimeout(night.dimT);
+      night.dimT = setTimeout(() => { night.dim = true; const x = $('#nightDim'); if (x) x.classList.add('on'); }, 15000);
+    },
+    lessonRead(el) { S.lessons[el.dataset.i] = today(); save(); render(); },
+    print() { window.print(); }
   };
+
+  function setMatchFreq(e, f) {
+    f = Math.round(Math.min(14000, Math.max(125, f)));
+    S.match[e].freq = f; save();
+    if (preview.ear === e) engine.setEarFreq(e, f);
+    const l = $('#mf_' + e); if (l) l.textContent = fmtHz(f);
+    const sl = $(`[data-input=matchFreq][data-ear=${e}]`); if (sl) sl.value = Math.round(1000 * Math.log(f / 125) / Math.log(14000 / 125));
+  }
 
   function setTmpFreq(f) {
     tmpFreq = Math.min(14000, Math.max(125, f));
@@ -556,7 +1049,19 @@
       if ($('#legalChk')) { $('#legalChk').checked = !!ticks[0]; $('#ageChk').checked = !!ticks[1]; inputs.legalChk(); }
     },
     legalChk() { const b = $('#acceptBtn'); if (b) b.disabled = !($('#legalChk').checked && $('#ageChk').checked); },
-    diaryLbl(el) { const l = $('#lbl_' + el.name); if (l) l.textContent = el.value; }
+    diaryLbl(el) { const l = $('#lbl_' + el.name); if (l) l.textContent = el.value; },
+    matchFreq(el) { setMatchFreq(el.dataset.ear, freqFromSlider(+el.value)); },
+    matchVol(el) {
+      const e = el.dataset.ear; S.match[e].vol = +el.value; save();
+      if (preview.ear === e) engine.setEarVolume(e, S.match[e].vol);
+      const l = $('#mv_' + e); if (l) l.textContent = t('level_db', { db: fmtDb(S.match[e].vol) });
+    },
+    nightVol(el) {
+      const e = el.dataset.ear; S.nightVol = { ...nightVols(), [e]: +el.value }; save();
+      if (night.int) engine.setEarVolume(e, S.nightVol[e]);
+      const l = $('#nv_' + e); if (l) l.textContent = t('level_db', { db: fmtDb(S.nightVol[e]) });
+    },
+    ckLbl(el) { const l = $('#ck_' + el.name); if (l) l.textContent = el.value; }
   };
 
   document.addEventListener('click', e => {
@@ -574,7 +1079,7 @@
       try {
         const d = JSON.parse(r.result);
         if (typeof d !== 'object' || !Array.isArray(d.diary)) throw 0;
-        S = Object.assign({}, DEF, d); setLang(S.lang); save(); toast(t('imported')); render();
+        S = Object.assign(JSON.parse(JSON.stringify(DEF)), d); setLang(S.lang); save(); toast(t('imported')); render();
       } catch (err) { toast(t('invalid')); }
     };
     r.readAsText(e.target.files[0]);
@@ -597,11 +1102,21 @@
       const entry = { date: today(), loud: +f.loud.value, annoy: +f.annoy.value, sleep: +f.sleep.value, stress: +f.stress.value, notes: f.notes.value.trim().slice(0, 500) };
       S.diary = S.diary.filter(d => d.date !== entry.date).concat(entry); save();
       toast(t('d_saved')); render();
+    } else if (f.id === 'checkinForm') {
+      const el = f.elements, thiV = el.thi.value;
+      const thi = thiV === '' ? null : Math.max(0, Math.min(100, Math.round(+thiV)));
+      const lv = S._pendingLevels || {};
+      const entry = { date: today(), annoy: +el.annoy.value, attention: +el.attention.value, sleep: +el.sleep.value, tolerance: +el.tolerance.value, thi,
+        left: lv.left ?? null, right: lv.right ?? null };
+      S.checkins = S.checkins.filter(c => c.date !== entry.date).concat(entry);
+      delete S._pendingLevels; save();
+      toast(t('ck_saved')); location.hash = '#progress';
     }
   });
 
   // ---------- Router ----------
-  const MORE_GROUP = ['more', 'profiles', 'profile', 'test', 'result', 'tone', 'exercises', 'settings', 'info', 'terms'];
+  const PROGRAM_GROUP = ['program', 'match', 'night', 'course', 'checkin', 'progress', 'report'];
+  const MORE_GROUP = ['more', 'relax', 'profiles', 'profile', 'test', 'result', 'tone', 'exercises', 'settings', 'info', 'terms'];
   function currentRoute() { return location.hash.slice(1).split('/')[0] || 'home'; }
   function render() {
     const [name, arg] = location.hash.slice(1).split('/');
@@ -609,6 +1124,7 @@
     if (!legalOk) { stopTherapy(0.1); if (name !== 'welcome') { location.hash = '#welcome'; return; } }
     const route = views[name] ? name : 'home';
     if (route !== 'relax') breathStop();
+    if (route !== 'match' && preview.ear) { if (engine.mode === 'match' && !night.int) engine.stop(0.2); preview.ear = null; }
     if (route !== 'tone') {
       tmpFreq = null; clearInterval(riTimer);
       if (engine.mode === 'tone' || (engine.mode === 'narrowband' && !player.int)) engine.stop(0.2);
@@ -616,7 +1132,7 @@
     $('#view').innerHTML = views[route](arg);
     document.querySelectorAll('[data-nav]').forEach(a => {
       const n = a.dataset.nav;
-      a.classList.toggle('active', n === route || (n === 'more' && MORE_GROUP.includes(route)));
+      a.classList.toggle('active', n === route || (n === 'more' && MORE_GROUP.includes(route)) || (n === 'program' && PROGRAM_GROUP.includes(route)));
     });
     document.body.classList.toggle('onboarding', route === 'welcome');
     updateMini(); tick();

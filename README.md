@@ -103,9 +103,21 @@ Then open **Tinitus** from the applications menu, or run `tinitus`. To update, r
 2. **Find your profile.** Tap *Take the test* (6 questions plus warning signs). The app assigns a main and a secondary profile. You can also pick a profile manually in *More → Tinnitus profiles*.
 3. **Pitch matching** (needed for tonal tinnitus). Go to *More → Pitch matching*, start with a very low volume, move the slider until the tone matches your tinnitus, check the octave, and tap *Save my frequency*.
 4. **Sound therapy.** Open *Therapy*, choose a sound (the recommended one is tagged), and set the volume to the **mixing point**: comfortable, with your tinnitus still slightly audible. Choose the ear and a timer, then press ▶.
-5. **Relaxation.** *Relax* includes guided breathing (4-7-8, box, coherent), progressive muscle relaxation, CBT reframing cards and mindful listening.
+5. **Relaxation.** *More → Relaxation and breathing* includes guided breathing (4-7-8, box, coherent), progressive muscle relaxation, CBT reframing cards and mindful listening.
 6. **Diary.** Log loudness, annoyance, sleep and stress every day. The chart shows your trend.
 7. **Settings.** Change the language, export or import your data (JSON backup), see the accepted terms, or delete everything.
+
+### 🌙 12-month program
+
+The *Program* tab is a guided one-year plan with three parts:
+
+- **Sound match.** You build a sound that resembles your tinnitus in each ear: timbre (beep, whistle, hiss or cricket), pitch and loudness. The first loudness you save is your baseline.
+- **Night-time stimulation.** Every night you fall asleep with your sound match at a low volume, adjusting each ear separately. The screen dims by itself and the session is logged with its hours and volume.
+- **Weekly course and check-ins.** One lesson per week (12 in total) and a check-in every 4 weeks, where you re-measure loudness and rate distress, attention, sleep and tolerance (plus an optional THI score).
+
+Stages: adaptation (weeks 1-4), continuous stimulation every night (until month 5), and gradual weaning from 5 to 2 nights per week (months 5-12). *Progress* shows a chart of each night's loudness and hours, a progress index (0-100) and the loudness change in dB since the baseline. *Report* produces a printable summary (save as PDF) for your clinician.
+
+This is a self-help program inspired by research on sound stimulation during sleep and habituation therapies. It is not a medical device.
 
 ### The 8 profiles
 
@@ -213,8 +225,9 @@ www/                    Web app (plain HTML/CSS/JS, no dependencies)
   css/styles.css
   js/data.js            Language-independent data (profiles, modes, test scoring, legal version)
   js/i18n/{en,es,de,fr,ja}.js   All texts: UI, profiles, exercises, test, Terms of Use
+  js/i18n/program.js    Texts of the 12-month program and course (es, en; other languages fall back to English)
   js/audio.js           Audio engine (Web Audio API)
-  js/app.js             UI, routing, diary, i18n
+  js/app.js             UI, routing, diary, 12-month program, i18n
   sw.js, manifest.webmanifest, icons/
 assets/                 Source icon and splash for native apps
 electron/main.js        Desktop wrapper (Windows/macOS/Linux)
@@ -335,9 +348,21 @@ Después abre **Tinitus** desde el menú de aplicaciones, o ejecuta `tinitus`. P
 2. **Descubre tu perfil.** Pulsa *Hacer el test* (6 preguntas más señales de alarma). La app te asigna un perfil principal y uno secundario. También puedes elegirlo a mano en *Más → Perfiles de acúfeno*.
 3. **Ajuste de tono** (necesario en acúfeno tonal). Ve a *Más → Ajuste de tono*, empieza con el volumen muy bajo y mueve el deslizador hasta que el tono se parezca a tu acúfeno. Comprueba la octava y pulsa *Guardar mi frecuencia*.
 4. **Terapia sonora.** En *Terapia*, elige un sonido (el recomendado está marcado) y ajusta el volumen al **punto de mezcla**: cómodo, y que aún oigas ligeramente tu acúfeno. Elige el oído y un temporizador, y pulsa ▶.
-5. **Relajación.** En *Relajar* tienes respiración guiada (4-7-8, caja, coherente), relajación muscular progresiva, tarjetas de reformulación (TCC) y atención plena al sonido.
+5. **Relajación.** En *Más → Relajación y respiración* tienes respiración guiada (4-7-8, caja, coherente), relajación muscular progresiva, tarjetas de reformulación (TCC) y atención plena al sonido.
 6. **Diario.** Registra cada día el volumen, la molestia, el sueño y el estrés. La gráfica muestra tu tendencia.
 7. **Ajustes.** Cambia el idioma, exporta o importa tus datos (copia de seguridad JSON), consulta los términos aceptados o bórralo todo.
+
+### 🌙 Programa de 12 meses
+
+La pestaña *Programa* es un plan guiado de un año con tres partes:
+
+- **Firma sonora.** Armas un sonido parecido a tu acúfeno en cada oído: timbre (pitido, silbido, siseo o grillo), tono e intensidad. La primera intensidad que guardas queda como medición inicial.
+- **Estimulación nocturna.** Cada noche te duermes con tu firma sonora a bajo volumen, ajustando cada oído por separado. La pantalla se oscurece sola y la sesión queda registrada con sus horas y su volumen.
+- **Curso semanal y controles.** Una lección por semana (12 en total) y un control cada 4 semanas, donde vuelves a medir la intensidad y puntúas malestar, atención, sueño y tolerancia (y, si quieres, el THI).
+
+Etapas: adaptación (semanas 1 a 4), estimulación continua todas las noches (hasta el 5.º mes) y retirada gradual de 5 a 2 noches por semana (meses 5 a 12). En *Evolución* ves un gráfico con la intensidad y las horas de cada noche, un índice de evolución (0 a 100) y cuántos dB bajó la intensidad desde la medición inicial. *Informe* genera un resumen imprimible (o en PDF) para tu profesional.
+
+Es un programa de autoayuda inspirado en la investigación sobre estimulación sonora durante el sueño y terapias de habituación. No es un dispositivo médico.
 
 ### Los 8 perfiles
 

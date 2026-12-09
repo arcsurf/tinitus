@@ -1,8 +1,8 @@
 /* Tinitus · Service worker for offline use. Bump VERSION when publishing changes. */
-const VERSION = 'tinitus-v1.1.0';
+const VERSION = 'tinitus-v1.2.0';
 const ASSETS = [
   './', './index.html', './manifest.webmanifest', './css/styles.css',
-  './js/data.js', './js/i18n/en.js', './js/i18n/es.js', './js/i18n/de.js', './js/i18n/fr.js', './js/i18n/ja.js',
+  './js/data.js', './js/i18n/en.js', './js/i18n/es.js', './js/i18n/de.js', './js/i18n/fr.js', './js/i18n/ja.js', './js/i18n/program.js',
   './js/audio.js', './js/app.js',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png'
 ];

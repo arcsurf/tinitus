@@ -187,7 +187,67 @@ class AudioEngine {
     nodes.forEach(n => { try { n.stop && n.stop(); } catch (e) {} try { n.disconnect(); } catch (e) {} });
   }
 
-  setVolume(v) { this.volume = v; if (this.ctx && this.playing) this._ramp(this._target(), 0.1); }
+  // ---------- Sonido personalizado por oído (programa nocturno y ajuste de la firma sonora) ----------
+  // cfg = { left: { on, freq, timbre, vol }, right: { on, freq, timbre, vol } }
+  // Cada oído tiene su propio generador y volumen, y va a su canal (izq./der.) sin pasar por el panner.
+  startMatch(cfg, opts = {}) {
+    const ctx = this.ensure();
+    this._teardown();
+    this.mode = 'match';
+    this.earGains = {}; this.earFreq = {};
+    const merger = ctx.createChannelMerger(2); this.nodes.push(merger);
+    ['left', 'right'].forEach((ear, ch) => {
+      const c = cfg[ear]; if (!c || !c.on) return;
+      const g = this._gain(this._earLevel(c.vol));
+      this.earGains[ear] = g;
+      this._timbre(c.timbre, c.freq, ear).connect(g);
+      g.connect(merger, 0, ch);
+    });
+    merger.connect(this.master);
+    this.playing = true;
+    this._ramp(0.9, opts.fadeIn ?? 3);
+  }
+
+  _earLevel(v) { return Math.pow(Math.max(0, Math.min(1, v)), 2); }
+
+  _timbre(type, freq, ear) {
+    const ctx = this.ctx, fn = (this.earFreq[ear] = []);
+    switch (type) {
+      case 'narrow': { // ruido de banda muy estrecha: "silbido" con textura
+        const bp = this._filter('bandpass', freq, 12); fn.push({ node: bp, mult: 1 });
+        return this._chain([this._src('white'), bp, this._gain(7)]);
+      }
+      case 'band': { // banda ancha: "siseo" / "vapor"
+        const bp = this._filter('bandpass', freq, 1.4); fn.push({ node: bp, mult: 1 });
+        return this._chain([this._src('white'), bp, this._gain(2.2)]);
+      }
+      case 'cricket': { // tono pulsado: "grillo" / "chicharra"
+        const osc = ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = freq; osc.start();
+        this.nodes.push(osc); fn.push({ node: osc, mult: 1 });
+        const am = this._gain(0.5);
+        const lfo = ctx.createOscillator(); lfo.type = 'square'; lfo.frequency.value = 7; lfo.start(); this.nodes.push(lfo);
+        const depth = this._gain(0.5); lfo.connect(depth); depth.connect(am.gain);
+        return this._chain([osc, am, this._gain(0.3)]);
+      }
+      default: { // 'tone': tono puro
+        const osc = ctx.createOscillator(); osc.type = 'sine'; osc.frequency.value = freq; osc.start();
+        this.nodes.push(osc); fn.push({ node: osc, mult: 1 });
+        return this._chain([osc, this._gain(0.25)]);
+      }
+    }
+  }
+
+  setEarVolume(ear, v) {
+    const g = this.earGains && this.earGains[ear];
+    if (g && this.ctx) g.gain.setTargetAtTime(this._earLevel(v), this.ctx.currentTime, 0.05);
+  }
+
+  setEarFreq(ear, f) {
+    if (!this.ctx || !this.earFreq || !this.earFreq[ear]) return;
+    this.earFreq[ear].forEach(({ node, mult }) => node.frequency.setTargetAtTime(f * mult, this.ctx.currentTime, 0.02));
+  }
+
+  setVolume(v) { this.volume = v; if (this.ctx && this.playing && this.mode !== 'match') this._ramp(this._target(), 0.1); }
 
   setPan(p) { this.pan = p; if (this.panner) this.panner.pan.setTargetAtTime(p, this.ctx.currentTime, 0.05); }
 
